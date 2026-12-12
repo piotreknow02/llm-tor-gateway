@@ -1,0 +1,15 @@
+# One OpenAI-compatible endpoint per line. No API keys - these endpoints
+# must not require authentication.
+#
+# Accepted forms (path suffixes are stripped automatically):
+#   https://host.example.com
+#   https://host.example.com/v1
+#   https://host.example.com/v1/chat/completions
+#
+# Lines starting with # and empty lines are ignored. The file is re-read on
+# every container start: new lines create channels, removed lines delete the
+# matching channel (matched by base URL + tag "endpoints-file").
+#
+# Examples:
+# https://text.pollinations.ai
+# http://192.168.1.50:8000/v1
