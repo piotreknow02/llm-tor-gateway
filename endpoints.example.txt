@@ -10,6 +10,14 @@
 # every container start: new lines create channels, removed lines delete the
 # matching channel (matched by base URL + tag "endpoints-file").
 #
-# Examples:
-# https://text.pollinations.ai
-# http://192.168.1.50:8000/v1
+# Endpoints must be publicly reachable: all traffic leaves through tor, and
+# tor exit nodes cannot route to private/LAN addresses (192.168.x.x,
+# 10.x.x.x, 172.16-31.x.x). Model discovery needs <endpoint>/v1/models to
+# answer with a JSON list; some services return other content there (the
+# channel is still created - add models in the console if discovery warns),
+# and some providers block tor exits outright (403). Test an endpoint
+# through the proxy before relying on it.
+#
+# Examples (verified through tor):
+# https://openrouter.ai/api        # public JSON model list, no key needed
+# https://your-public-host.example.com/v1

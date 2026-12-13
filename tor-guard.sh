@@ -7,6 +7,9 @@
 #               as tor reports 100% bootstrap.
 # Rotation:     every ROTATE_INTERVAL seconds tor receives a NEWNYM signal,
 #               forcing all new streams onto fresh circuits.
+# Re-seed:      if the one-shot seed program exited without success (its
+#               marker file is missing) and tor is bootstrapped, the guard
+#               re-runs it, at most every SEED_RETRY_COOLDOWN seconds.
 #
 # Enforcement begins only after tor's first successful bootstrap, so a cold
 # start does not flap new-api up and down while tor is still connecting.
@@ -15,16 +18,23 @@ set -u
 TOR_CONTROL_PORT="${TOR_CONTROL_PORT:-9051}"
 ROTATE_INTERVAL="${ROTATE_INTERVAL:-3600}"
 GUARD_INTERVAL="${GUARD_INTERVAL:-10}"
-PASS="${TOR_CONTROL_PASSWORD:-}"
+TOR_COOKIE_FILE="${TOR_COOKIE_FILE:-/data/tor/control_auth_cookie}"
+SEED_OK_MARKER="${SEED_OK_MARKER:-/data/.seed-ok}"
+SEED_RETRY_COOLDOWN="${SEED_RETRY_COOLDOWN:-300}"
 
 log() { echo "[tor-guard] $(date -u +%FT%TZ) $*"; }
 
 # ctrl <control-command>: authenticate and run one control command.
 # Prints tor's reply line; non-zero exit if the control port or auth fails.
+# Auth uses tor's cookie file (0600, root-readable) - no secret in the env.
 ctrl() {
-    local cmd="$1" reply rc
+    local cmd="$1" reply rc cookie
+    # tor expects the cookie as a 64-char hex string, unquoted: a quoted
+    # argument keeps its quote characters and fails tor's length check.
+    cookie="$(od -vN 32 -An -tx1 "$TOR_COOKIE_FILE" 2>/dev/null | tr -d ' \n')"
+    [ -n "$cookie" ] || return 1
     exec 3<>"/dev/tcp/127.0.0.1/${TOR_CONTROL_PORT}" 2>/dev/null || return 1
-    printf 'AUTHENTICATE "%s"\r\n' "$PASS" >&3 || { exec 3>&- 3<&-; return 1; }
+    printf 'AUTHENTICATE %s\r\n' "$cookie" >&3 || { exec 3>&- 3<&-; return 1; }
     IFS= read -r -t 5 reply <&3 || { exec 3>&- 3<&-; return 1; }
     case "$reply" in 250*) ;; *) exec 3>&- 3<&-; return 1 ;; esac
     printf '%s\r\n' "$cmd" >&3 || { exec 3>&- 3<&-; return 1; }
@@ -46,6 +56,7 @@ log "guard started (rotate every ${ROTATE_INTERVAL}s, poll every ${GUARD_INTERVA
 enforce=0
 last_rotate=0
 last_pct=""
+last_seed_try=0
 
 while true; do
     phase="$(ctrl 'GETINFO status/bootstrap-phase' 2>/dev/null || true)"
@@ -72,10 +83,10 @@ while true; do
                 if [ $(( now - last_rotate )) -ge "$ROTATE_INTERVAL" ]; then
                     if reply="$(ctrl 'SIGNAL NEWNYM')" && [[ "$reply" == 250* ]]; then
                         log "circuit rotated (NEWNYM accepted)"
+                        last_rotate="$now"
                     else
-                        log "NEWNYM rejected; tor will be re-checked next cycle"
+                        log "NEWNYM rejected; retrying next cycle"
                     fi
-                    last_rotate="$now"
                 fi
                 ;;
             STOPPED|BACKOFF|FATAL|EXITED)
@@ -86,6 +97,19 @@ while true; do
                 # supervisord socket not up yet - nothing to do this cycle.
                 ;;
         esac
+
+        # Self-heal: re-run the one-shot seed if it exited without success
+        # (tor was still cold while it ran, or the kill switch stopped
+        # new-api mid-seed) and tor is ready now. The marker file written by
+        # a successful seed stops the loop; the cooldown keeps a failing
+        # seed from being restarted every cycle.
+        if [ ! -f "$SEED_OK_MARKER" ] \
+           && [ "$(supervisorctl status seed-endpoints 2>/dev/null | awk '{print $2}')" = "EXITED" ] \
+           && [ $(( $(date +%s) - last_seed_try )) -ge "$SEED_RETRY_COOLDOWN" ]; then
+            last_seed_try="$(date +%s)"
+            log "seed exited without success; re-running it (tor is bootstrapped)"
+            supervisorctl start seed-endpoints || true
+        fi
     else
         if [ "$enforce" -eq 1 ]; then
             state="$(app_state)"

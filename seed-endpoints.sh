@@ -5,12 +5,23 @@
 # line; comments (#) and blank lines are ignored. Each line becomes one
 # new-api channel (type OpenAI) whose base URL is the line, with the tor
 # SOCKS5 proxy attached. Model lists are discovered from <base>/v1/models
-# through tor when possible.
+# through the channel's tor proxy.
 #
 # The script is idempotent: channels are matched by name (= base URL) and
 # tag; channels carrying the tag that are no longer in the file are deleted.
 # It provisions a global API key only when explicitly enabled
 # (GLOBAL_API_KEY_ENABLED=true); by default no bearer key is created.
+#
+# Model lists come from new-api's built-in, proxy-aware channel fetch
+# (GET /api/channel/fetch_models/:id), which queries <base>/v1/models
+# through the channel's tor proxy - no separate curl-through-tor needed.
+# The seed waits for tor to fully bootstrap before reconciling, retries the
+# whole run up to SEED_ATTEMPTS times, and writes /data/.seed-ok on success;
+# tor-guard re-runs it when that marker is missing and tor is ready.
+#
+# With OPEN_RELAY (default true) the seed also provisions the nginx front
+# proxy's injected relay key, so /v1/* works without any bearer key on a
+# trusted network.
 set -uo pipefail
 
 # supervisord hands supervised programs an open stdin pipe; without this,
@@ -30,21 +41,39 @@ case "$(printf '%s' "$GLOBAL_API_KEY_ENABLED" | tr '[:upper:]' '[:lower:]')" in
     true|1|yes|on) GLOBAL_API_KEY_ENABLED=true ;;
     *) GLOBAL_API_KEY_ENABLED=false ;;
 esac
+# Open relay (default on): the nginx front injects a container-internal
+# bearer key for /v1/*, so clients on a trusted network need no key.
+# Set OPEN_RELAY=false to require bearer tokens instead.
+OPEN_RELAY="${OPEN_RELAY:-true}"
+case "$(printf '%s' "$OPEN_RELAY" | tr '[:upper:]' '[:lower:]')" in
+    false|0|no|off) OPEN_RELAY=false ;;
+    *) OPEN_RELAY=true ;;
+esac
+NGINX_KEY_FILE="${NGINX_KEY_FILE:-/etc/nginx/lan-relay-key.conf}"
 ROOT_USER="${ROOT_USER:-root}"
 ROOT_PASSWORD_FILE="/data/.root-password"
 API_TIMEOUT="${API_TIMEOUT:-30}"
 MODEL_FETCH_TIMEOUT="${MODEL_FETCH_TIMEOUT:-60}"
+# Bounded retries: a failed attempt (new-api briefly unreachable, tor not
+# bootstrapped yet, transient API error, or the kill switch stopping
+# new-api mid-seed) is retried; only after all attempts fail does the
+# script exit non-zero. On success it writes a marker tor-guard checks to
+# decide whether a re-seed is needed.
+SEED_ATTEMPTS="${SEED_ATTEMPTS:-3}"
+SEED_RETRY_DELAY="${SEED_RETRY_DELAY:-30}"
+SEED_OK_MARKER="/data/.seed-ok"
+TOR_COOKIE_FILE="${TOR_COOKIE_FILE:-/data/tor/control_auth_cookie}"
 
 COOKIE_JAR="$(mktemp)"
 trap 'rm -f "$COOKIE_JAR"' EXIT
 
 log() { echo "[seed] $(date -u +%FT%TZ) $*"; }
-die() { log "FATAL: $*"; exit 1; }
+die() { log "ERROR: $*"; exit 1; }
 
 # Local admin API calls never go through tor.
-api() { # api METHOD PATH [JSON-BODY]
-    local method="$1" path="$2" body="${3:-}"
-    local args=(-sS --noproxy '*' -m "$API_TIMEOUT"
+api() { # api METHOD PATH [JSON-BODY] [TIMEOUT]
+    local method="$1" path="$2" body="${3:-}" timeout="${4:-$API_TIMEOUT}"
+    local args=(-sS --noproxy '*' -m "$timeout"
                 -b "$COOKIE_JAR" -c "$COOKIE_JAR"
                 -X "$method" -H 'Content-Type: application/json')
     [ -n "${ADMIN_TOKEN:-}" ] && args+=(-H "Authorization: Bearer ${ADMIN_TOKEN}")
@@ -54,13 +83,16 @@ api() { # api METHOD PATH [JSON-BODY]
 
 api_ok() { jq -e '.success == true' >/dev/null 2>&1; }
 
-tor_curl() { curl -sS --proxy "$TOR_SOCKS" -m "$MODEL_FETCH_TIMEOUT" "$@"; }
-
-# tor control port helper (same protocol as tor-guard.sh).
+# tor control port helper (same protocol as tor-guard.sh). Authenticates
+# with tor's cookie file (0600, root-readable) - no secret in the env.
 ctrl() {
-    local cmd="$1" reply rc
+    local cmd="$1" reply rc cookie
+    # tor expects the cookie as a 64-char hex string, unquoted: a quoted
+    # argument keeps its quote characters and fails tor's length check.
+    cookie="$(od -vN 32 -An -tx1 "$TOR_COOKIE_FILE" 2>/dev/null | tr -d ' \n')"
+    [ -n "$cookie" ] || return 1
     exec 3<>"/dev/tcp/127.0.0.1/${TOR_CONTROL_PORT}" 2>/dev/null || return 1
-    printf 'AUTHENTICATE "%s"\r\n' "${TOR_CONTROL_PASSWORD:-}" >&3 || { exec 3>&- 3<&-; return 1; }
+    printf 'AUTHENTICATE %s\r\n' "$cookie" >&3 || { exec 3>&- 3<&-; return 1; }
     IFS= read -r -t 5 reply <&3 || { exec 3>&- 3<&-; return 1; }
     case "$reply" in 250*) ;; *) exec 3>&- 3<&-; return 1 ;; esac
     printf '%s\r\n' "$cmd" >&3 || { exec 3>&- 3<&-; return 1; }
@@ -71,6 +103,9 @@ ctrl() {
     printf '%s\n' "$reply"
 }
 
+# Everything below runs as one attempt; the retry wrapper at the bottom of
+# the script calls it in a subshell so die/exit only ends the attempt.
+seed_body() {
 # ---------------------------------------------------------------- wait for API
 for _ in $(seq 1 90); do
     curl -sS --noproxy '*' -m 5 -o /dev/null "$API_BASE/api/setup" 2>/dev/null && break
@@ -86,11 +121,9 @@ for _ in $(seq 1 90); do
     [[ "$phase" == *"PROGRESS=100"* ]] && break
     sleep 2
 done
-if [[ "$phase" == *"PROGRESS=100"* ]]; then
-    log "tor bootstrapped"
-else
-    log "WARNING: tor not fully bootstrapped yet; model discovery may fail (channels will still be created)"
-fi
+[[ "$phase" == *"PROGRESS=100"* ]] \
+    || die "tor not fully bootstrapped after 180s; model discovery requires tor (attempt will be retried)"
+log "tor bootstrapped"
 
 # ------------------------------------------------------------- root account
 ROOT_PASSWORD="${ROOT_PASSWORD:-}"
@@ -165,10 +198,58 @@ else
     fi
 fi
 
+# ------------------------------------------------------------ open relay key
+# new-api has no open mode - its relay endpoints always require a bearer
+# token - so the nginx front injects a container-internal key for /v1/*
+# (OPEN_RELAY, default true): clients on a trusted network need no key.
+# Provision the internal token, hand its key to nginx, and reload it. The
+# key never leaves the container. OPEN_RELAY=false resets the injection so
+# /v1/* requires bearer tokens again.
+OPEN_RELAY_KEY_NAME="open-relay-key"
+
+write_relay_key_map() { # write_relay_key_map KEY -> nginx map file (atomic)
+    local key="$1" tmp
+    tmp="$(mktemp "$(dirname "$NGINX_KEY_FILE")/.lan-relay-key.XXXXXX")" || return 1
+    {
+        printf 'map $http_authorization $authorization_out {\n'
+        printf '    default $http_authorization;\n'
+        printf '    ""      "Bearer %s";\n' "$key"
+        printf '}\n'
+    } > "$tmp" || { rm -f "$tmp"; return 1; }
+    mv "$tmp" "$NGINX_KEY_FILE"
+}
+
+if [ "$OPEN_RELAY" != false ]; then
+    open_tokens="$(api GET '/api/token/?p=1&page_size=200')"
+    open_tid="$(printf '%s' "$open_tokens" \
+        | jq -r --arg n "$OPEN_RELAY_KEY_NAME" '[.data.items[]? | select(.name == $n)][0].id // empty')"
+    if [ -z "$open_tid" ]; then
+        resp="$(api POST /api/token/ \
+            "$(jq -nc --arg n "$OPEN_RELAY_KEY_NAME" \
+                '{name:$n, expired_time:-1, unlimited_quota:true,
+                  group:"default", model_limits_enabled:false, remain_quota:0}')")"
+        printf '%s' "$resp" | api_ok || die "open-relay token creation failed: $resp"
+        open_tokens="$(api GET '/api/token/?p=1&page_size=200')"
+        open_tid="$(printf '%s' "$open_tokens" \
+            | jq -r --arg n "$OPEN_RELAY_KEY_NAME" '[.data.items[]? | select(.name == $n)][0].id // empty')"
+    fi
+    [ -n "$open_tid" ] || die "could not resolve the open-relay token id"
+    # POST /api/token/:id/key returns the stored key; it does not rotate it.
+    open_key="$(api POST "/api/token/${open_tid}/key" | jq -r '.data.key // empty')"
+    [ -n "$open_key" ] || die "could not retrieve the open-relay key"
+    write_relay_key_map "$open_key" || die "could not write $NGINX_KEY_FILE"
+    nginx -s reload 2>/dev/null || log "WARNING: nginx reload failed; it will pick the key up on its next start"
+    log "open relay enabled: /v1/* needs no bearer key (internal key injected by nginx)"
+else
+    write_relay_key_map "open-relay-not-configured" || die "could not reset $NGINX_KEY_FILE"
+    nginx -s reload 2>/dev/null || true
+    log "open relay disabled (OPEN_RELAY=false): /v1/* requires a bearer token"
+fi
+
 # ---------------------------------------------------------- endpoints file
 if [ ! -f "$ENDPOINTS_FILE" ]; then
     log "no endpoints file at $ENDPOINTS_FILE - nothing to seed"
-    exit 0
+    return 0
 fi
 
 # Normalize: strip CR, whitespace, comments, and known path suffixes so that
@@ -204,7 +285,7 @@ done < "$ENDPOINTS_FILE"
 
 if [ "${#bases[@]}" -eq 0 ]; then
     log "endpoints file contains no usable entries - nothing to seed"
-    exit 0
+    return 0
 fi
 log "seeding ${#bases[@]} endpoint(s) from $ENDPOINTS_FILE"
 
@@ -223,42 +304,32 @@ list_channels() {
     done
     printf '%s' "$out"
 }
-existing="$(list_channels)" || existing='[]'
+existing="$(list_channels)" \
+    || die "channel list failed; refusing to seed (proceeding with an empty list would create duplicates)"
 
 # ------------------------------------------------------------- model fetch
-fetch_models() { # fetch_models BASE -> comma-joined ids on stdout
-    local base="$1" path resp models
-    for path in /v1/models /models; do
-        resp="$(tor_curl -f "${base}${path}" 2>/dev/null)" || continue
-        [ -n "$resp" ] || continue
-        models="$(printf '%s' "$resp" | jq -r '
-            def ids:
-                if type == "object" then (.id // empty)
-                elif type == "string" then .
-                else empty end;
-            (.data // .models // empty) as $list
-            | if ($list | type) == "array"
-              then $list[] | ids
-              else empty end
-            | select(. != null and . != "")' 2>/dev/null | sort -u | paste -sd, -)"
-        [ -n "$models" ] && { printf '%s' "$models"; return 0; }
-    done
-    return 1
+# new-api's built-in channel fetch (GET /api/channel/fetch_models/:id):
+# queries <base_url>/v1/models through the channel's configured proxy (the
+# tor SOCKS proxy) and returns normalized ids. Returns non-zero (and no
+# output) when the fetch fails or yields no models.
+fetch_models() { # fetch_models CHANNEL_ID -> comma-joined ids on stdout
+    local cid="$1" resp models
+    resp="$(api GET "/api/channel/fetch_models/${cid}" "" "$MODEL_FETCH_TIMEOUT")" || return 1
+    printf '%s' "$resp" | api_ok || return 1
+    models="$(printf '%s' "$resp" | jq -r '
+        [(.data // [])[] | select(type == "string" and . != "")] | join(",")' 2>/dev/null)" || return 1
+    [ -n "$models" ] || return 1
+    printf '%s' "$models"
 }
 
-# -------------------------------------------------------- create/update loop
+# ------------------------------------------------------- create/update loop
 setting_json="$(jq -nc --arg p "$TOR_SOCKS" '{proxy:$p}')"
 failures=0
 for base in "${bases[@]}"; do
-    models="$(fetch_models "$base")" || models=""
-    if [ -z "$models" ]; then
-        log "WARNING: could not discover models for $base via tor; channel created without a model list (add models in the console or fix the endpoint)"
-    fi
-
     chan_json="$(jq -nc \
         --arg name "$base" --arg key "$NOAUTH_KEY" --arg base "$base" \
-        --arg models "$models" --arg tag "$CHANNEL_TAG" --argjson setting "$setting_json" \
-        '{type: 1, name: $name, key: $key, base_url: $base, models: $models,
+        --arg tag "$CHANNEL_TAG" --argjson setting "$setting_json" \
+        '{type: 1, name: $name, key: $key, base_url: $base,
           group: "default", tag: $tag, setting: ($setting | tostring)}')"
 
     cid="$(printf '%s' "$existing" \
@@ -275,11 +346,34 @@ for base in "${bases[@]}"; do
         action="created"
     fi
 
-    if printf '%s' "$resp" | api_ok; then
-        log "${action} channel for ${base} (models: ${models:-none})"
-    else
+    if ! printf '%s' "$resp" | api_ok; then
         log "ERROR: failed to ${action} channel for ${base}: $resp"
         failures=$((failures + 1))
+        continue
+    fi
+    # A created channel's id comes back in the response (data.id).
+    [ "$action" = created ] && cid="$(printf '%s' "$resp" | jq -r '.data.id // empty')"
+
+    # Discover the model list through the built-in proxy-aware fetch and
+    # store it on the channel. A failed fetch is only a warning: the
+    # channel stays (usable once models are added in the console) and the
+    # next seed run retries. An update never wipes a previously stored list
+    # (empty/absent models is skipped by new-api's patch update).
+    if [ -z "$cid" ]; then
+        log "${action} channel for ${base} (WARNING: no channel id; cannot discover models)"
+        continue
+    fi
+    if models="$(fetch_models "$cid")"; then
+        resp="$(api PUT /api/channel/ \
+            "$(jq -nc --argjson id "$cid" --arg m "$models" '{id:$id, models:$m}')")"
+        if printf '%s' "$resp" | api_ok; then
+            log "${action} channel for ${base} (models: ${models})"
+        else
+            log "ERROR: failed to store models for ${base}: $resp"
+            failures=$((failures + 1))
+        fi
+    else
+        log "${action} channel for ${base} (WARNING: models not discovered through tor; add models in the console or fix the endpoint)"
     fi
 done
 
@@ -303,5 +397,23 @@ done < <(printf '%s' "$existing" \
     | jq -r --arg t "$CHANNEL_TAG" '.[] | select(.tag == $t) | "\(.id) \(.name)"')
 
 log "seeding finished (${failures} failure(s))"
-[ "$failures" -eq 0 ] || exit 1
-exit 0
+[ "$failures" -eq 0 ] || return 1
+return 0
+}
+
+# ---------------------------------------------------------------------- run
+# Bounded retries; on success write the marker tor-guard watches for.
+attempt=1
+while true; do
+    if (seed_body); then
+        touch "$SEED_OK_MARKER" 2>/dev/null || true
+        exit 0
+    fi
+    if [ "$attempt" -ge "$SEED_ATTEMPTS" ]; then
+        log "FATAL: seeding failed after ${SEED_ATTEMPTS} attempt(s)"
+        exit 1
+    fi
+    log "seed attempt ${attempt} failed; retrying in ${SEED_RETRY_DELAY}s"
+    sleep "$SEED_RETRY_DELAY"
+    attempt=$((attempt + 1))
+done
